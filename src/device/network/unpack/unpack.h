@@ -10,7 +10,7 @@
 #include "unpack_defs.h"
 
 #include "op128.h"
-#include "bitops.h"
+#include "align.h"
 #include "device.h"
 #include "common.h"
 
@@ -19,10 +19,10 @@
 inline __device__ void load64gpu(const uint64_t* ptr, uint64_t &v) {
   #if __CUDA_ARCH__ >= 700
       asm volatile("ld.relaxed.gpu.u64 {%0}, [%1];"
-      : "=l"(v) : "l"(ptr) : "memory");
+      : "=l"(v) : "l"(ptr));
   #else
       asm volatile("ld.volatile.global.u64 {%0}, [%1];"
-      : "=l"(v) : "l"(ptr) : "memory");
+      : "=l"(v) : "l"(ptr));
   #endif
 }
 
@@ -33,22 +33,18 @@ inline __device__ void load64gpu(const uint64_t* ptr, uint64_t &v) {
 // Map internal association of handle with group and peer index (called once at init time)
 inline __device__ void ncclNetDeviceUnpackSetup(void* ohandle, const int group, const int index) {
   struct unpackNetDeviceHandle* handle = (struct unpackNetDeviceHandle*) ohandle;
-  // coverity[index_parm:FALSE]
   ncclShmem.groups[group].devicePlugin.unpack.g_meta[index] = handle->meta;
   ncclShmem.devicePlugin.unpack.bounce_buf = handle->bounce_buf;
-  // coverity[index_parm:FALSE]
-  ncclShmem.groups[group].devicePlugin.unpack.head[index] = handle->head;
+  ncclShmem.groups[group].devicePlugin.unpack.head = handle->head;
 }
 
-inline __device__ void ncclNetDeviceIncrementHead(const int group, const int index) {
-  // coverity[index_parm:FALSE]
-  ncclShmem.groups[group].devicePlugin.unpack.head[index]++;
+inline __device__ void ncclNetDeviceIncrementHead(const int group) {
+  ncclShmem.groups[group].devicePlugin.unpack.head++;
 }
 
-inline __device__ void ncclNetDeviceSaveHead(void* ohandle, const int group, const int index) {
+inline __device__ void ncclNetDeviceSaveHead(void* ohandle, const int group) {
   struct unpackNetDeviceHandle* handle = (struct unpackNetDeviceHandle*) ohandle;
-  // coverity[index_parm:FALSE]
-  handle->head = ncclShmem.groups[group].devicePlugin.unpack.head[index];
+  handle->head = ncclShmem.groups[group].devicePlugin.unpack.head;
 }
 
 template <uint8_t sz>
@@ -187,7 +183,7 @@ inline __device__ void ncclNetDeviceUnpack</*Recv=*/1>(
     // Pack data from the internal iovec to the supplied flat srcs buffer using all the threads
     // + Src is necessary in the case of accessing the user buffer directly
     ncclNetDeviceUnpackInner(tid, tidInBlock, nworkers, group /* in case they need to use split warps shared memory partitioning*/,
-      ix, ncclShmem.groups[group].srcs[ix + Src], workSize, ncclShmem.groups[group].devicePlugin.unpack.head[ix]);
+        ix, ncclShmem.groups[group].srcs[ix + Src], workSize, ncclShmem.groups[group].devicePlugin.unpack.head);
   }
 }
 
@@ -230,8 +226,6 @@ inline __device__ void ncclNetDeviceUnpackInner(
 
   int PPW = ppw(nbytes, nw);
 
-  // Coverity reports a potential overflow but in reality PPW is tiny so there's no need to store it in an uint64_t.
-  // coverity[overflow_before_widen]
   for (uint64_t meta_s = w * PPW; meta_s < meta_cnt; meta_s += nw * PPW) {
 
     uint64_t iter_meta_cnt = meta_cnt - meta_s;
@@ -248,7 +242,7 @@ inline __device__ void ncclNetDeviceUnpackInner(
 
     for (int x = 0; x < iter_meta_cnt; x++) {
       int meta_idx = x + w * PPW;
-
+      
       // load page offs
       loadShmem128(shmemCvtPtr((uint64_t*) (s_meta + meta_idx)), meta.r64[0], meta.r64[1]);
 

@@ -10,45 +10,30 @@
 #include "nccl.h"
 #include "checks.h"
 
-#include <cuda.h>
-#include <cuda_runtime.h>
 #include <stdint.h>
-#include <mutex>
-
-// ncclCudaContext: wraps a CUDA context with per-context state.
-struct ncclCudaContext;
-
-// Get a ncclCudaContext to track the currently active CUDA context.
-ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out);
-// Drop reference.
-void ncclCudaContextDrop(struct ncclCudaContext* cxt);
 
 /* ncclCudaGraph: Wraps a cudaGraph_t so that we can support pre-graph CUDA runtimes
  * easily.
  */
 struct ncclCudaGraph {
 #if CUDART_VERSION >= 11030
-  cudaStream_t origin;
   cudaGraph_t graph;
   unsigned long long graphId;
-  int graphUsageMode;
 #endif
 };
 
-inline struct ncclCudaGraph ncclCudaGraphNone(int graphUsageMode) {
+inline struct ncclCudaGraph ncclCudaGraphNone() {
   struct ncclCudaGraph tmp;
   #if CUDART_VERSION >= 11030
-    tmp.origin = nullptr;
     tmp.graph = nullptr;
     tmp.graphId = ULLONG_MAX;
-    tmp.graphUsageMode = graphUsageMode;
   #endif
   return tmp;
 }
 
 inline bool ncclCudaGraphValid(struct ncclCudaGraph graph) {
   #if CUDART_VERSION >= 11030
-    return graph.graphId != ULLONG_MAX;
+    return graph.graph != nullptr;
   #else
     return false;
   #endif
@@ -62,7 +47,7 @@ inline bool ncclCudaGraphSame(struct ncclCudaGraph a, struct ncclCudaGraph b) {
   #endif
 }
 
-ncclResult_t ncclCudaGetCapturingGraph(struct ncclCudaGraph* graph, cudaStream_t stream, int graphUsageMode);
+ncclResult_t ncclCudaGetCapturingGraph(struct ncclCudaGraph* graph, cudaStream_t stream);
 ncclResult_t ncclCudaGraphAddDestructor(struct ncclCudaGraph graph, cudaHostFn_t fn, void* arg);
 
 /* ncclStrongStream: An abstraction over CUDA streams that do not lose their
@@ -72,69 +57,84 @@ ncclResult_t ncclCudaGraphAddDestructor(struct ncclCudaGraph graph, cudaHostFn_t
  * streams unfit for the use of serializing access to a persistent resource.
  * Strong streams have been introduced to address this need.
  *
- * All updates to a strong stream must be enclosed by a Acquire/Release pair.
+ * - All updates to a strong stream must be enclosed by a Acquire/Release pair.
  *
- * Acquire retrieves a "work" stream (cudaStream_t) which may be used to add
- * work.
+ * - The Acquire, Release, and all updates take a ncclCudaGraph parameter
+ *   indicating the currently capturing graph (or none). This parameter must be
+ *   the same for the entire sequence of {Acquire; ...; Release}.
  *
- * Release publishes the work streams work into the strong stream. The Release
- * must be issued by the same thread that did the Acquire.
+ * - An {Acquire; ...; Release} sequence must not be concurrent with any
+ *   other operations against the strong stream including graph launches which
+ *   reference this stream.
  */
 struct ncclStrongStream;
 
 ncclResult_t ncclStrongStreamConstruct(struct ncclStrongStream* ss);
 ncclResult_t ncclStrongStreamDestruct(struct ncclStrongStream* ss);
 
-// Acquire the strong stream. Upon return `*workStream` will be usable to add work.
-// `concurrent` indicates if other threads may be using the strong stream.
+// Acquire-fence the strong stream.
 ncclResult_t ncclStrongStreamAcquire(
-  struct ncclCudaGraph graph, struct ncclStrongStream* ss, bool concurrent, cudaStream_t* workStream
+  struct ncclCudaGraph graph, struct ncclStrongStream* ss
 );
 
-// Get the workStream for an already acquired strong stream.
-// `concurrent` indicates if other threads may be using the strong stream.
-ncclResult_t ncclStrongStreamAcquiredWorkStream(
-  struct ncclCudaGraph graph, struct ncclStrongStream* ss, bool concurrent, cudaStream_t* workStream
+// Acquire-fence the strong stream assuming no graph is capturing. This permits
+// the caller to enqueue directly to the `ss->cudaStream` member using native CUDA
+// calls. Strong stream still must be released via:
+//   ncclStrongStreamRelease(ncclCudaGraphNone(), ss);
+ncclResult_t ncclStrongStreamAcquireUncaptured(struct ncclStrongStream* ss);
+
+// Release-fence of the strong stream.
+ncclResult_t ncclStrongStreamRelease(struct ncclCudaGraph graph, struct ncclStrongStream* ss);
+
+// Add a host launch to the stream.
+ncclResult_t ncclStrongStreamLaunchHost(
+  struct ncclCudaGraph graph, struct ncclStrongStream* ss,
+  cudaHostFn_t fn, void* arg
+);
+// Add a kernel launch to the stream.
+ncclResult_t ncclStrongStreamLaunchKernel(
+  struct ncclCudaGraph graph, struct ncclStrongStream* ss,
+  void* fn, dim3 grid, dim3 block, void** args, size_t sharedMemBytes
 );
 
-// Release of the strong stream.
-// `concurrent` indicates if other threads may be using the strong stream.
-ncclResult_t ncclStrongStreamRelease(struct ncclCudaGraph graph, struct ncclStrongStream* ss, bool concurrent);
-
-ncclResult_t ncclStreamWaitStream(
-  cudaStream_t a, cudaStream_t b, cudaEvent_t scratchEvent
+// Cause `a` to wait for the current state `b`. Both `a` and `b` must be acquired.
+// `b_subsumes_a` indicates that all work in `a` is already present in `b`, thus
+// we want to fast-forward `a` to be a clone of `b`. Knowing this permits the
+// implementation to induce few graph dependencies.
+ncclResult_t ncclStrongStreamWaitStream(
+  struct ncclCudaGraph graph, struct ncclStrongStream* a, struct ncclStrongStream* b, bool b_subsumes_a=false
 );
-
-// Like cudaStreamWaitEvent except `e` must be strictly ahead of everything in `s`.
-ncclResult_t ncclStreamAdvanceToEvent(struct ncclCudaGraph g, cudaStream_t s, cudaEvent_t e);
+// `b` must be capturing within `graph`.
+ncclResult_t ncclStrongStreamWaitStream(
+  struct ncclCudaGraph graph, struct ncclStrongStream* a, cudaStream_t b, bool b_subsumes_a=false
+);
+// `a` must be capturing within `graph`.
+ncclResult_t ncclStrongStreamWaitStream(
+  struct ncclCudaGraph graph, cudaStream_t a, struct ncclStrongStream* b, bool b_subsumes_a=false
+);
 
 // Synchrnoization does not need the strong stream to be acquired.
 ncclResult_t ncclStrongStreamSynchronize(struct ncclStrongStream* ss);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct ncclStrongStreamCapture; // internal to ncclStrongStream
+struct ncclStrongStreamGraph; // internal to ncclStrongStream
 
 struct ncclStrongStream {
-  // The stream to use for non-captured work.
-  cudaStream_t liveStream;
-  void* liveAcquiredBy;
+  // Used when not graph capturing.
+  cudaStream_t cudaStream;
 #if CUDART_VERSION >= 11030
-  // This stream ever appeared in a graph capture.
-  bool everCaptured;
-  std::mutex mutex;
-  struct ncclStrongStreamCapture* captureHead;
   // The event used to establish order between graphs and streams. During acquire
   // this event is waited on, during release it is recorded to.
   cudaEvent_t serialEvent;
+  // This stream ever appeared in a graph capture.
+  bool everCaptured;
+  // Tracks whether serialEvent needs to be recorded to upon Release().
+  bool serialEventNeedsRecord;
+  struct ncclStrongStreamGraph* graphHead;
+#else
+  cudaEvent_t scratchEvent;
 #endif
-};
-
-struct ncclCudaContext {
-  struct ncclCudaContext* next;
-  CUcontext hcontext;
-  int refCount;
-  struct ncclStrongStream launchOrder;
 };
 
 #endif

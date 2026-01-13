@@ -9,17 +9,12 @@
 
 #include "nccl.h"
 #include "alloc.h"
-#include "bitops.h"
 #include "checks.h"
-#include "compiler.h"
 #include <stdint.h>
 #include <time.h>
 #include <sched.h>
 #include <algorithm>
 #include <new>
-#include <type_traits>
-#include <mutex>
-#include <condition_variable>
 
 int ncclCudaCompCap();
 
@@ -30,9 +25,9 @@ ncclResult_t busIdToInt64(const char* busId, int64_t* id);
 ncclResult_t getBusId(int cudaDev, int64_t *busId);
 
 ncclResult_t getHostName(char* hostname, int maxlen, const char delim);
+uint64_t getHash(const char* string, int n);
 uint64_t getHostHash();
 uint64_t getPidHash();
-uint64_t hashCombine(uint64_t baseHash, uint64_t value);
 ncclResult_t getRandomData(void* buffer, size_t bytes);
 
 struct netIf {
@@ -44,13 +39,9 @@ int parseStringList(const char* string, struct netIf* ifList, int maxList);
 bool matchIfList(const char* string, int port, struct netIf* ifList, int listSize, bool matchExact);
 
 static long log2i(long n) {
-  return log2Down(n);
-}
-
-// Comparator function for qsort/bsearch to compare integers
-static int compareInts(const void *a, const void *b) {
-    int ia = *(const int*)a, ib = *(const int*)b;
-    return (ia > ib) - (ia < ib);
+ long l = 0;
+ while (n>>=1) l++;
+ return l;
 }
 
 inline uint64_t clockNano() {
@@ -59,7 +50,8 @@ inline uint64_t clockNano() {
   return uint64_t(ts.tv_sec)*1000*1000*1000 + ts.tv_nsec;
 }
 
-/* get any bytes of random data from /dev/urandom, return ncclSuccess (0) if it succeeds. */
+/* get any bytes of random data from /dev/urandom, return 0 if it succeeds; else
+ * return -1 */
 inline ncclResult_t getRandomData(void* buffer, size_t bytes) {
   ncclResult_t ret = ncclSuccess;
   if (bytes > 0) {
@@ -71,26 +63,16 @@ inline ncclResult_t getRandomData(void* buffer, size_t bytes) {
   return ret;
 }
 
-static inline int gcd(int a, int b) {
-  // use the euclidian algorithm
-  while (b != 0) {
-    int temp = b;
-    b = a % b;
-    a = temp;
-  }
-  return a;
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 template<typename Int>
 inline void ncclAtomicRefCountIncrement(Int* refs) {
-  COMPILER_ATOMIC_FETCH_ADD(refs, 1, std::memory_order_relaxed);
+  __atomic_fetch_add(refs, 1, __ATOMIC_RELAXED);
 }
 
 template<typename Int>
 inline Int ncclAtomicRefCountDecrement(Int* refs) {
-  return COMPILER_ATOMIC_SUB_FETCH(refs, 1, std::memory_order_acq_rel);
+  return __atomic_sub_fetch(refs, 1, __ATOMIC_ACQ_REL);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -109,11 +91,8 @@ void ncclMemoryStackConstruct(struct ncclMemoryStack* me);
 void ncclMemoryStackDestruct(struct ncclMemoryStack* me);
 void ncclMemoryStackPush(struct ncclMemoryStack* me);
 void ncclMemoryStackPop(struct ncclMemoryStack* me);
-void* ncclMemoryStackAlloc(struct ncclMemoryStack* me, size_t size, size_t align);
 template<typename T>
 T* ncclMemoryStackAlloc(struct ncclMemoryStack* me, size_t n=1);
-template<typename Header, typename Element>
-inline Header* ncclMemoryStackAllocInlineArray(struct ncclMemoryStack* me, size_t nElt);
 
 ////////////////////////////////////////////////////////////////////////////////
 /* ncclMemoryPool: A free-list of same-sized allocations. It is an invalid for
@@ -156,26 +135,29 @@ T* ncclIntruQueueHead(ncclIntruQueue<T,next> *me);
 template<typename T, T *T::*next>
 void ncclIntruQueueEnqueue(ncclIntruQueue<T,next> *me, T *x);
 template<typename T, T *T::*next>
-void ncclIntruQueueEnqueueFront(ncclIntruQueue<T,next> *me, T *x);
-template<typename T, T *T::*next>
 T* ncclIntruQueueDequeue(ncclIntruQueue<T,next> *me);
 template<typename T, T *T::*next>
 T* ncclIntruQueueTryDequeue(ncclIntruQueue<T,next> *me);
 template<typename T, T *T::*next>
-void ncclIntruQueueTransfer(ncclIntruQueue<T,next> *dst, ncclIntruQueue<T,next> *src);
-
+void ncclIntruQueueFreeAll(ncclIntruQueue<T,next> *me, ncclMemoryPool *memPool);
 
 ////////////////////////////////////////////////////////////////////////////////
-/* ncclThreadSignal: Couples a std::mutex and std::condition_variable together. The "mutex"
+/* ncclThreadSignal: Couples a pthread mutex and cond together. The "mutex"
  * and "cond" fields are part of the public interface.
  */
 struct ncclThreadSignal {
-  std::mutex mutex;
-  std::condition_variable cond;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
 };
 
+// returns {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER}
+constexpr ncclThreadSignal ncclThreadSignalStaticInitializer();
+
+void ncclThreadSignalConstruct(struct ncclThreadSignal* me);
+void ncclThreadSignalDestruct(struct ncclThreadSignal* me);
+
 // A convenience instance per-thread.
-extern thread_local struct ncclThreadSignal ncclThreadSignalLocalInstance;
+extern __thread struct ncclThreadSignal ncclThreadSignalLocalInstance;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -237,7 +219,7 @@ inline void ncclMemoryStackConstruct(struct ncclMemoryStack* me) {
 inline void* ncclMemoryStack::allocate(struct ncclMemoryStack* me, size_t size, size_t align) {
   uintptr_t o = (me->topFrame.bumper + align-1) & -uintptr_t(align);
   void* obj;
-  if (COMPILER_EXPECT(o + size <= me->topFrame.end, true)) {
+  if (__builtin_expect(o + size <= me->topFrame.end, true)) {
     me->topFrame.bumper = o + size;
     obj = reinterpret_cast<void*>(o);
   } else {
@@ -246,28 +228,11 @@ inline void* ncclMemoryStack::allocate(struct ncclMemoryStack* me, size_t size, 
   return obj;
 }
 
-inline void* ncclMemoryStackAlloc(struct ncclMemoryStack* me, size_t size, size_t align) {
-  void *obj = ncclMemoryStack::allocate(me, size, align);
-  memset(obj, 0, size);
-  return obj;
-}
-
 template<typename T>
 inline T* ncclMemoryStackAlloc(struct ncclMemoryStack* me, size_t n) {
   void *obj = ncclMemoryStack::allocate(me, n*sizeof(T), alignof(T));
   memset(obj, 0, n*sizeof(T));
   return (T*)obj;
-}
-
-template<typename Header, typename Element>
-inline Header* ncclMemoryStackAllocInlineArray(struct ncclMemoryStack* me, size_t nElt) {
-  size_t size = sizeof(Header);
-  size = (size + alignof(Element)-1) & -alignof(Element);
-  size += nElt*sizeof(Element);
-  size_t align = alignof(Header) < alignof(Element) ? alignof(Element) : alignof(Header);
-  void *obj = ncclMemoryStack::allocate(me, size, align);
-  memset(obj, 0, size);
-  return (Header*)obj;
 }
 
 inline void ncclMemoryStackPush(struct ncclMemoryStack* me) {
@@ -307,7 +272,7 @@ template<typename T>
 inline T* ncclMemoryPoolAlloc(struct ncclMemoryPool* me, struct ncclMemoryStack* backing) {
   using Cell = ncclMemoryPool::Cell;
   Cell* cell;
-  if (COMPILER_EXPECT(me->head != nullptr, true)) {
+  if (__builtin_expect(me->head != nullptr, true)) {
     cell = me->head;
     me->head = cell->next;
   } else {
@@ -374,13 +339,6 @@ inline void ncclIntruQueueEnqueue(ncclIntruQueue<T,next> *me, T *x) {
 }
 
 template<typename T, T *T::*next>
-inline void ncclIntruQueueEnqueueFront(ncclIntruQueue<T,next> *me, T *x) {
-  if (me->head == nullptr) me->tail = x;
-  x->*next = me->head;
-  me->head = x;
-}
-
-template<typename T, T *T::*next>
 inline T* ncclIntruQueueDequeue(ncclIntruQueue<T,next> *me) {
   T *ans = me->head;
   me->head = ans->*next;
@@ -425,11 +383,31 @@ inline T* ncclIntruQueueTryDequeue(ncclIntruQueue<T,next> *me) {
 }
 
 template<typename T, T *T::*next>
-void ncclIntruQueueTransfer(ncclIntruQueue<T,next> *dst, ncclIntruQueue<T,next> *src) {
-  (dst->tail ? dst->tail->next : dst->head) = src->head;
-  if (src->tail) dst->tail = src->tail;
-  src->head = nullptr;
-  src->tail = nullptr;
+void ncclIntruQueueFreeAll(ncclIntruQueue<T,next> *me, ncclMemoryPool *pool) {
+  T *head = me->head;
+  me->head = nullptr;
+  me->tail = nullptr;
+  while (head != nullptr) {
+    T *tmp = head->*next;
+    ncclMemoryPoolFree(pool, tmp);
+    head = tmp;
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+constexpr ncclThreadSignal ncclThreadSignalStaticInitializer() {
+  return {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
+}
+
+inline void ncclThreadSignalConstruct(struct ncclThreadSignal* me) {
+  pthread_mutex_init(&me->mutex, nullptr);
+  pthread_cond_init(&me->cond, nullptr);
+}
+
+inline void ncclThreadSignalDestruct(struct ncclThreadSignal* me) {
+  pthread_mutex_destroy(&me->mutex);
+  pthread_cond_destroy(&me->cond);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -450,32 +428,31 @@ void ncclIntruQueueMpscConstruct(struct ncclIntruQueueMpsc<T,next>* me) {
 
 template<typename T, T *T::*next>
 bool ncclIntruQueueMpscEmpty(struct ncclIntruQueueMpsc<T,next>* me) {
-  return COMPILER_ATOMIC_LOAD(&me->tail, std::memory_order_relaxed) <= 0x2;
+  return __atomic_load_n(&me->tail, __ATOMIC_RELAXED) <= 0x2;
 }
 
 template<typename T, T *T::*next>
 bool ncclIntruQueueMpscEnqueue(ncclIntruQueueMpsc<T,next>* me, T* x) {
-  COMPILER_ATOMIC_STORE(&(x->*next), nullptr, std::memory_order_relaxed);
-  uintptr_t utail = COMPILER_ATOMIC_EXCHANGE(&me->tail, reinterpret_cast<uintptr_t>(x), std::memory_order_acq_rel);
+  __atomic_store_n(&(x->*next), nullptr, __ATOMIC_RELAXED);
+  uintptr_t utail = __atomic_exchange_n(&me->tail, reinterpret_cast<uintptr_t>(x), __ATOMIC_ACQ_REL);
   T* prev = reinterpret_cast<T*>(utail);
   T** prevNext = utail <= 0x2 ? &me->head : &(prev->*next);
-  COMPILER_ATOMIC_STORE(prevNext, x, std::memory_order_relaxed);
+  __atomic_store_n(prevNext, x, __ATOMIC_RELAXED);
   if (utail == 0x1) { // waiting
-    std::atomic_thread_fence(std::memory_order_acquire); // to see me->waiting
+    __atomic_thread_fence(__ATOMIC_ACQUIRE); // to see me->waiting
     // This lock/unlock is essential to ensure we don't race ahead of the consumer
     // and signal the cond before they begin waiting on it.
     struct ncclThreadSignal* waiting = me->waiting;
-    {
-      std::unique_lock<std::mutex> lock(waiting->mutex);
-    }
-    waiting->cond.notify_all();
+    pthread_mutex_lock(&waiting->mutex);
+    pthread_mutex_unlock(&waiting->mutex);
+    pthread_cond_broadcast(&waiting->cond);
   }
   return utail != 0x2; // not abandoned
 }
 
 template<typename T, T *T::*next>
 T* ncclIntruQueueMpscDequeueAll(ncclIntruQueueMpsc<T,next>* me, bool waitSome) {
-  T* head = COMPILER_ATOMIC_LOAD(&me->head, std::memory_order_relaxed);
+  T* head = __atomic_load_n(&me->head, __ATOMIC_RELAXED);
   if (head == nullptr) {
     if (!waitSome) return nullptr;
     uint64_t t0 = clockNano();
@@ -483,30 +460,31 @@ T* ncclIntruQueueMpscDequeueAll(ncclIntruQueueMpsc<T,next>* me, bool waitSome) {
     do {
       if (clockNano()-t0 >= 10*1000) { // spin for first 10us
         struct ncclThreadSignal* waitSignal = &ncclThreadSignalLocalInstance;
-        std::unique_lock<std::mutex> lock(waitSignal->mutex);
+        pthread_mutex_lock(&waitSignal->mutex);
         uintptr_t expected = sleeping ? 0x1 : 0x0;
         uintptr_t desired = 0x1;
         me->waiting = waitSignal; // release done by successful compare exchange
-        if (COMPILER_ATOMIC_COMPARE_EXCHANGE(&me->tail, &expected, desired, std::memory_order_release, std::memory_order_relaxed)) {
+        if (__atomic_compare_exchange_n(&me->tail, &expected, desired, /*weak=*/true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
           sleeping = true;
-          waitSignal->cond.wait(lock);
+          pthread_cond_wait(&waitSignal->cond, &waitSignal->mutex);
         }
+        pthread_mutex_unlock(&waitSignal->mutex);
       }
-      head = COMPILER_ATOMIC_LOAD(&me->head, std::memory_order_relaxed);
+      head = __atomic_load_n(&me->head, __ATOMIC_RELAXED);
     } while (head == nullptr);
   }
 
-  COMPILER_ATOMIC_STORE(&me->head, nullptr, std::memory_order_relaxed);
-  uintptr_t utail = COMPILER_ATOMIC_EXCHANGE(&me->tail, 0x0, std::memory_order_acq_rel);
+  __atomic_store_n(&me->head, nullptr, __ATOMIC_RELAXED);
+  uintptr_t utail = __atomic_exchange_n(&me->tail, 0x0, __ATOMIC_ACQ_REL);
   T* tail = utail <= 0x2 ? nullptr : reinterpret_cast<T*>(utail);
   T *x = head;
   while (x != tail) {
     T *x1;
     int spins = 0;
     while (true) {
-      x1 = COMPILER_ATOMIC_LOAD(&(x->*next), std::memory_order_relaxed);
+      x1 = __atomic_load_n(&(x->*next), __ATOMIC_RELAXED);
       if (x1 != nullptr) break;
-      if (++spins == 1024) { spins = 1024-1; std::this_thread::yield(); }
+      if (++spins == 1024) { spins = 1024-1; sched_yield(); }
     }
     x = x1;
   }
@@ -516,182 +494,31 @@ T* ncclIntruQueueMpscDequeueAll(ncclIntruQueueMpsc<T,next>* me, bool waitSome) {
 template<typename T, T *T::*next>
 T* ncclIntruQueueMpscAbandon(ncclIntruQueueMpsc<T,next>* me) {
   uintptr_t expected = 0x0;
-  if (COMPILER_ATOMIC_COMPARE_EXCHANGE(&me->tail, &expected, /*desired=*/0x2, std::memory_order_relaxed, std::memory_order_relaxed)) {
+  if (__atomic_compare_exchange_n(&me->tail, &expected, /*desired=*/0x2, /*weak=*/true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     return nullptr;
   } else {
     int spins = 0;
     T* head;
     while (true) {
-      head = COMPILER_ATOMIC_LOAD(&me->head, std::memory_order_relaxed);
+      head = __atomic_load_n(&me->head, __ATOMIC_RELAXED);
       if (head != nullptr) break;
-      if (++spins == 1024) { spins = 1024-1; std::this_thread::yield(); }
+      if (++spins == 1024) { spins = 1024-1; sched_yield(); }
     }
-    COMPILER_ATOMIC_STORE(&me->head, nullptr, std::memory_order_relaxed);
-    uintptr_t utail = COMPILER_ATOMIC_EXCHANGE(&me->tail, 0x2, std::memory_order_acq_rel);
+    __atomic_store_n(&me->head, nullptr, __ATOMIC_RELAXED);
+    uintptr_t utail = __atomic_exchange_n(&me->tail, 0x2, __ATOMIC_ACQ_REL);
     T* tail = utail <= 0x2 ? nullptr : reinterpret_cast<T*>(utail);
     T *x = head;
     while (x != tail) {
       T *x1;
       spins = 0;
       while (true) {
-        x1 = COMPILER_ATOMIC_LOAD(&(x->*next), std::memory_order_relaxed);
+        x1 = __atomic_load_n(&(x->*next), __ATOMIC_RELAXED);
         if (x1 != nullptr) break;
-        if (++spins == 1024) { spins = 1024-1; std::this_thread::yield(); }
+        if (++spins == 1024) { spins = 1024-1; sched_yield(); }
       }
       x = x1;
     }
     return head;
   }
 }
-
-ncclResult_t ncclBitsToString(uint32_t bits, uint32_t mask, const char* (*toStr)(int), char *buf, size_t bufLen, const char *wildcard);
-
-////////////////////////////////////////////////////////////////////////////////
-// Hash function for pointer types (shared by address map implementations)
-uint64_t ncclHashPointer(int hbits, void* key);
-
-////////////////////////////////////////////////////////////////////////////////
-// Intrusive address map implementation (avoids per-entry allocations)
-
-/*
- * ncclIntruAddressMap Usage Contract
- * ===================================
- *
- * OVERVIEW:
- *   - Intrusive map that stores next-pointers directly in user objects
- *   - Avoids separate malloc per entry (only allocates bucket table)
- *   - Uses C++ templates for type safety with type-erased implementation
- *
- * CONSTRUCTION:
- *   - POD type with automatic zero-initialization for static/global instances
- *   - Example (global): static ncclIntruAddressMap<Obj, void*, &Obj::key, &Obj::next> globalMap;
- *   - Example (local): ncclIntruAddressMap<Obj, void*, &Obj::key, &Obj::next> localMap = {};
- *   - Zero-initialization works: ncclIntruAddressMap<...> map = {};
- *
- * DESTRUCTION:
- *   - NO explicit destructor function is provided
- *   - The map automatically cleans up internal memory when the last entry is removed
- *   - When count reaches 0, the internal table is freed and the map returns to
- *     zero-initialized state, making destruction trivial (no-op)
- *
- * USER RESPONSIBILITY:
- *   - Caller MUST remove all inserted objects before abandoning the map
- *   - Failure to remove all objects will leak memory (the internal bucket table)
- *   - Objects must outlive their presence in the map
- *   - Key and next-pointer fields are modified by the map
- *   - Delete/free objects separately after removing from map
- *
- * THREAD SAFETY:
- *   - This data structure is NOT thread-safe
- *   - Caller must provide external synchronization
- *
- * USAGE VALIDATION:
- *   Compile-time checks (via static_assert):
- *   - Key type size must be <= sizeof(uintptr_t)
- *
- *   Runtime checks (returns ncclInvalidUsage with WARN):
- *   - Map pointer must not be NULL
- *   - Object pointer must not be NULL (for Insert/Find operations)
- *   - Key size must be valid (0 < keySize <= sizeof(uintptr_t))
- */
-
-// Untyped internal structure
-struct ncclIntruAddressMap_untyped {
-  int hbits;  // log2 of table size
-  int count;  // number of entries
-  void** table;
-};
-
-// Typed wrapper (uses composition for C compatibility)
-template<typename Obj, typename Key, Key Obj::*keyField, Obj* Obj::*nextField>
-struct ncclIntruAddressMap {
-  // Compile-time checks for valid usage
-  static_assert(sizeof(Key) <= sizeof(uintptr_t),
-    "ncclIntruAddressMap: Key type size must be <= sizeof(uintptr_t). "
-    "Keys larger than a pointer cannot be safely converted to uintptr_t.");
-
-  ncclIntruAddressMap_untyped base;
-};
-
-// Destructor (optional - only needed if entries remain in map)
-// Note: Map auto-cleans when last entry is removed, so this is only needed
-// if abandoning a non-empty map to avoid leaking the bucket table.
-template<typename Obj, typename Key, Key Obj::*keyField, Obj* Obj::*nextField>
-static inline void ncclIntruAddressMapDestruct(struct ncclIntruAddressMap<Obj, Key, keyField, nextField>* map) {
-  if (map->base.table != nullptr) {
-    free(map->base.table);
-    map->base.table = nullptr;
-  }
-  map->base.hbits = 0;
-  map->base.count = 0;
-}
-
-// Internal untyped function prototypes
-ncclResult_t ncclIntruAddressMapInsert_untyped(
-  struct ncclIntruAddressMap_untyped* map,
-  int keySize, int keyFieldOffset, int nextFieldOffset,
-  uintptr_t key, void* object);
-
-ncclResult_t ncclIntruAddressMapFind_untyped(
-  struct ncclIntruAddressMap_untyped* map,
-  int keySize, int keyFieldOffset, int nextFieldOffset,
-  uintptr_t key, void** object);
-
-ncclResult_t ncclIntruAddressMapRemove_untyped(
-  struct ncclIntruAddressMap_untyped* map,
-  int keySize, int keyFieldOffset, int nextFieldOffset,
-  uintptr_t key);
-
-// Typed template implementations (type-erasing wrappers)
-template<typename Obj, typename Key, Key Obj::*keyField, Obj* Obj::*nextField>
-static inline ncclResult_t ncclIntruAddressMapInsert(
-    struct ncclIntruAddressMap<Obj, Key, keyField, nextField>* map,
-    Key key, Obj* object) {
-  Obj dummy;
-  // Using offsetof macro would be better except it won't work with non-C types,
-  // like those that involve inheritance.
-  int keyFieldOffset = (char*)&(dummy.*keyField) - (char*)&dummy;
-  int nextFieldOffset = (char*)&(dummy.*nextField) - (char*)&dummy;
-  return ncclIntruAddressMapInsert_untyped(
-    &map->base, (int)sizeof(Key), keyFieldOffset, nextFieldOffset,
-    reinterpret_cast<uintptr_t>(key), object);
-}
-
-template<typename Obj, typename Key, Key Obj::*keyField, Obj* Obj::*nextField>
-static inline ncclResult_t ncclIntruAddressMapFind(
-    struct ncclIntruAddressMap<Obj, Key, keyField, nextField>* map,
-    Key key, Obj** object) {
-  Obj dummy;
-  int keyFieldOffset = (char*)&(dummy.*keyField) - (char*)&dummy;
-  int nextFieldOffset = (char*)&(dummy.*nextField) - (char*)&dummy;
-  void* tmp;
-  ncclResult_t ret = ncclIntruAddressMapFind_untyped(
-    &map->base, (int)sizeof(Key), keyFieldOffset, nextFieldOffset,
-    reinterpret_cast<uintptr_t>(key), &tmp);
-  *object = (Obj*)tmp;
-  return ret;
-}
-
-template<typename Obj, typename Key, Key Obj::*keyField, Obj* Obj::*nextField>
-static inline ncclResult_t ncclIntruAddressMapRemove(
-    struct ncclIntruAddressMap<Obj, Key, keyField, nextField>* map,
-    Key key) {
-  Obj dummy;
-  int keyFieldOffset = (char*)&(dummy.*keyField) - (char*)&dummy;
-  int nextFieldOffset = (char*)&(dummy.*nextField) - (char*)&dummy;
-  return ncclIntruAddressMapRemove_untyped(
-    &map->base, (int)sizeof(Key), keyFieldOffset, nextFieldOffset,
-    reinterpret_cast<uintptr_t>(key));
-}
-
-inline ncclResult_t ncclThreadJoin(std::thread& thread) {
-  try {
-    thread.join();
-    return ncclSuccess;
-  } catch (const std::exception& e) {
-    WARN("Thread join failed: %s", e.what());
-    return ncclSystemError;
-  }
-}
-
 #endif
