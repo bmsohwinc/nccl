@@ -6,13 +6,12 @@
 
 #include "ipcsocket.h"
 #include "utils.h"
-#include "os.h"
-#include "param.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 
-NCCL_PARAM(IpcUseAbstractSocket, "IPC_USE_ABSTRACT_SOCKET", 1);
+// Enable Linux abstract socket naming
+#define USE_ABSTRACT_SOCKET
 
 #define NCCL_IPC_SOCKNAME_STR "/tmp/nccl-socket-%d-%lx"
 
@@ -20,7 +19,7 @@ NCCL_PARAM(IpcUseAbstractSocket, "IPC_USE_ABSTRACT_SOCKET", 1);
  * Create a Unix Domain Socket
  */
 ncclResult_t ncclIpcSocketInit(ncclIpcSocket *handle, int rank, uint64_t hash, volatile uint32_t* abortFlag) {
-  int fd = NCCL_INVALID_SOCKET;
+  int fd = -1;
   struct sockaddr_un cliaddr;
   char temp[NCCL_IPC_SOCKNAME_LEN] = "";
 
@@ -28,7 +27,7 @@ ncclResult_t ncclIpcSocketInit(ncclIpcSocket *handle, int rank, uint64_t hash, v
     return ncclInternalError;
   }
 
-  handle->fd = NCCL_INVALID_SOCKET;
+  handle->fd = -1;
   handle->socketName[0] = '\0';
   if ((fd = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) {
     WARN("UDS: Socket creation error : %s (%d)", strerror(errno), errno);
@@ -42,22 +41,18 @@ ncclResult_t ncclIpcSocketInit(ncclIpcSocket *handle, int rank, uint64_t hash, v
   int len = snprintf(temp, NCCL_IPC_SOCKNAME_LEN, NCCL_IPC_SOCKNAME_STR, rank, hash);
   if (len > (sizeof(cliaddr.sun_path) - 1)) {
     WARN("UDS: Cannot bind provided name to socket. Name too large");
-    close(fd);
     return ncclInternalError;
   }
+#ifndef USE_ABSTRACT_SOCKET
+  unlink(temp);
+#endif
 
-  int useAbstractSocket = ncclParamIpcUseAbstractSocket();
-  if (!useAbstractSocket) {
-    // For regular Unix domain sockets, unlink any existing socket file
-    (void) unlink(temp);
-  }
+  TRACE(NCCL_INIT, "UDS: Creating socket %s", temp);
 
-  TRACE(NCCL_INIT|NCCL_P2P, "UDS: Creating socket %s%s", temp, useAbstractSocket ? " (abstract)" : "");
-
-  strcpy(cliaddr.sun_path, temp);
-  if (useAbstractSocket) {
-    cliaddr.sun_path[0] = '\0'; // Linux abstract socket trick
-  }
+  strncpy(cliaddr.sun_path, temp, len);
+#ifdef USE_ABSTRACT_SOCKET
+  cliaddr.sun_path[0] = '\0'; // Linux abstract socket trick
+#endif
   if (bind(fd, (struct sockaddr *)&cliaddr, sizeof(cliaddr)) < 0) {
     WARN("UDS: Binding to socket %s failed : %s (%d)", temp, strerror(errno), errno);
     close(fd);
@@ -71,7 +66,7 @@ ncclResult_t ncclIpcSocketInit(ncclIpcSocket *handle, int rank, uint64_t hash, v
   // Mark socket as non-blocking
   if (handle->abortFlag) {
     int flags;
-    SYSCHECK(flags = fcntl(fd, F_GETFL), "fcntl");
+    EQCHECK(flags = fcntl(fd, F_GETFL), -1);
     SYSCHECK(fcntl(fd, F_SETFL, flags | O_NONBLOCK), "fcntl");
   }
 
@@ -80,7 +75,7 @@ ncclResult_t ncclIpcSocketInit(ncclIpcSocket *handle, int rank, uint64_t hash, v
 
 ncclResult_t ncclIpcSocketGetFd(struct ncclIpcSocket* handle, int* fd) {
   if (handle == NULL) {
-    WARN("ncclIpcSocketGetFd: pass NULL socket");
+    WARN("ncclSocketGetFd: pass NULL socket");
     return ncclInvalidArgument;
   }
   if (fd) *fd = handle->fd;
@@ -94,10 +89,11 @@ ncclResult_t ncclIpcSocketClose(ncclIpcSocket *handle) {
   if (handle->fd <= 0) {
     return ncclSuccess;
   }
-  int useAbstractSocket = ncclParamIpcUseAbstractSocket();
-  if (!useAbstractSocket) {
-    (void) unlink(handle->socketName);
+#ifndef USE_ABSTRACT_SOCKET
+  if (handle->socketName[0] != '\0') {
+    unlink(handle->socketName);
   }
+#endif
   close(handle->fd);
 
   return ncclSuccess;
@@ -136,7 +132,7 @@ ncclResult_t ncclIpcSocketRecvMsg(ncclIpcSocket *handle, void *hdr, int hdrLen, 
       WARN("UDS: Receiving data over socket failed : %d", errno);
       return ncclSystemError;
     }
-    if (handle->abortFlag && COMPILER_ATOMIC_LOAD(handle->abortFlag, std::memory_order_acquire)) return ncclInternalError;
+    if (handle->abortFlag && *handle->abortFlag) return ncclInternalError;
   }
 
   if (recvFd != NULL) {
@@ -172,7 +168,7 @@ ncclResult_t ncclIpcSocketSendMsg(ncclIpcSocket *handle, void *hdr, int hdrLen, 
   } control_un;
 
   struct cmsghdr *cmptr;
-  char dummy_buffer[1] = {'\0'};
+  char dummy_buffer[1];
   struct sockaddr_un cliaddr;
 
   // Construct client address to send this shareable handle to
@@ -184,17 +180,17 @@ ncclResult_t ncclIpcSocketSendMsg(ncclIpcSocket *handle, void *hdr, int hdrLen, 
     WARN("UDS: Cannot connect to provided name for socket. Name too large");
     return ncclInternalError;
   }
-  strcpy(cliaddr.sun_path, temp);
+  (void) strncpy(cliaddr.sun_path, temp, len);
 
-  int useAbstractSocket = ncclParamIpcUseAbstractSocket();
-  if (useAbstractSocket) {
-    cliaddr.sun_path[0] = '\0'; // Linux abstract socket trick
-  }
+#ifdef USE_ABSTRACT_SOCKET
+  cliaddr.sun_path[0] = '\0'; // Linux abstract socket trick
+#endif
 
-  TRACE(NCCL_INIT, "UDS: Sending hdr %p len %d fd %d to UDS socket %s", hdr, hdrLen, sendFd, temp);
+  TRACE(NCCL_INIT, "UDS: Sending hdr %p len %d to UDS socket %s", hdr, hdrLen, temp);
 
   if (sendFd != -1) {
-    memset(&control_un, '\0', sizeof(control_un));
+    TRACE(NCCL_INIT, "UDS: Sending fd %d to UDS socket %s", sendFd, temp);
+
     msg.msg_control = control_un.control;
     msg.msg_controllen = sizeof(control_un.control);
 
@@ -225,7 +221,7 @@ ncclResult_t ncclIpcSocketSendMsg(ncclIpcSocket *handle, void *hdr, int hdrLen, 
       WARN("UDS: Sending data over socket %s failed : %s (%d)", temp, strerror(errno), errno);
       return ncclSystemError;
     }
-    if (handle->abortFlag && COMPILER_ATOMIC_LOAD(handle->abortFlag, std::memory_order_acquire)) return ncclInternalError;
+    if (handle->abortFlag && *handle->abortFlag) return ncclInternalError;
   }
 
   return ncclSuccess;
